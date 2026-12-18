@@ -38,7 +38,6 @@
 ```bash
 npm install -g firebase-tools
 firebase login
-firebase use --add          # اختار المشروع اللي عملته
 cd functions && npm install && cd ..
 firebase deploy --only firestore:rules,storage,functions
 ```
