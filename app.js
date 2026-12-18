@@ -6,11 +6,8 @@ import {
 import {
   initializeFirestore, connectFirestoreEmulator, persistentLocalCache, persistentMultipleTabManager,
   doc, getDoc, setDoc, updateDoc, addDoc, deleteDoc, onSnapshot, collection, query, orderBy,
-  limit, limitToLast, serverTimestamp, writeBatch, arrayUnion, arrayRemove
+  limit, limitToLast, serverTimestamp, writeBatch, arrayUnion, arrayRemove, Bytes
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-import {
-  getStorage, connectStorageEmulator, ref, uploadBytes, getDownloadURL, deleteObject
-} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js";
 import { getMessaging, getToken, deleteToken, isSupported } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging.js";
 
 /* ---------- أدوات صغيرة ---------- */
@@ -67,12 +64,10 @@ function start() {
   const app = initializeApp(cfg);
   const auth = getAuth(app);
   const db = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
-  const st = getStorage(app);
   // للتجربة المحلية فقط: افتح الصفحة بـ ?emu=1 على localhost
   if (location.hostname === "localhost" && new URLSearchParams(location.search).has("emu")) {
     connectAuthEmulator(auth, "http://localhost:9099", { disableWarnings: true });
     connectFirestoreEmulator(db, "localhost", 8080);
-    connectStorageEmulator(st, "localhost", 9199);
   }
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(console.warn);
 
@@ -282,8 +277,6 @@ function start() {
     if (atBottom || scrollNext) { box.scrollTop = box.scrollHeight; scrollNext = false; }
   }
 
-  const urls = new Map();
-  const audioUrl = p => { if (!urls.has(p)) urls.set(p, getDownloadURL(ref(st, p))); return urls.get(p); };
 
   function msgNode(m) {
     const mine = m.from === me.uid;
@@ -293,7 +286,8 @@ function start() {
       const a = document.createElement("audio");
       a.controls = true; a.preload = "none";
       w.append(a);
-      audioUrl(m.path).then(u => { a.src = u; }).catch(() => a.replaceWith(el("div", "mut", "🎤 الرسالة الصوتية مش متاحة")));
+      try { a.src = URL.createObjectURL(new Blob([m.audio.toUint8Array()], { type: m.mime })); }
+      catch { a.replaceWith(el("div", "mut", "🎤 الرسالة الصوتية مش متاحة")); }
     } else {
       w.append(el("div", "txt", (m.type === "alert" ? "🚨 " : "") + m.text));
     }
@@ -308,9 +302,7 @@ function start() {
     return w;
   }
   async function delMsg(m) {
-    const cid = cur;
-    if (m.type === "voice") await deleteObject(ref(st, m.path)).catch(e => console.warn(e));
-    await deleteDoc(doc(msgsCol(cid), m.id));
+    await deleteDoc(doc(msgsCol(cur), m.id));
   }
 
   function addMsg(cid, data) {
@@ -340,7 +332,7 @@ function start() {
 
   /* ---------- الفويس ---------- */
   let rec = null, recStream = null, chunks = [], recStart = 0, recTimer = null;
-  const MAX_SEC = 180;
+  const MAX_SEC = 90; // الفويس بيتحفظ جوه قاعدة البيانات (حد المستند 1 ميجا)
   $("mic").onclick = () => run($("mic"), startRec);
   $("recCancel").onclick = () => stopRec(false);
   $("recSend").onclick = () => stopRec(true);
@@ -350,7 +342,7 @@ function start() {
     try { recStream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
     catch { throw userErr("لازم تسمح للتطبيق يستخدم المايك"); }
     const mime = ["audio/webm;codecs=opus", "audio/mp4", "audio/webm", "audio/ogg"].find(t => MediaRecorder.isTypeSupported(t));
-    rec = new MediaRecorder(recStream, mime ? { mimeType: mime } : undefined);
+    rec = new MediaRecorder(recStream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 32000 });
     chunks = [];
     rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
     rec.start(250);
@@ -374,16 +366,14 @@ function start() {
       if (!send || !cid) return;
       if (dur < 1) { toast("التسجيل قصير أوي"); return; }
       const type = (r.mimeType || chunks[0]?.type || "audio/webm").split(";")[0];
-      run(null, () => sendVoice(cid, new Blob(chunks, { type }), Math.min(dur, 300)));
+      run(null, () => sendVoice(cid, new Blob(chunks, { type }), Math.min(dur, MAX_SEC + 5)));
     };
     r.stop();
   }
   async function sendVoice(cid, blob, dur) {
-    const ext = { "audio/mp4": "m4a", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/aac": "aac" }[blob.type] || "webm";
-    const path = `families/${fid}/chats/${cid}/${me.uid}_${Date.now()}.${ext}`;
-    toast("بيتبعت… 🎤", false, 1500);
-    await uploadBytes(ref(st, path), blob, { contentType: blob.type });
-    await addMsg(cid, { type: "voice", path, dur });
+    if (blob.size > 950000) throw userErr("الفويس طويل أوي — قسّمه على رسالتين");
+    const audio = Bytes.fromUint8Array(new Uint8Array(await blob.arrayBuffer()));
+    await addMsg(cid, { type: "voice", audio, mime: blob.type || "audio/webm", dur });
   }
 
   /* ---------- التنبيهات السريعة ---------- */
@@ -514,8 +504,11 @@ function start() {
     checkPush();
   }
   function pushOn() { return "Notification" in window && Notification.permission === "granted" && !!localStorage.getItem("pushToken"); }
+  // الإشعارات والتطبيق مقفول محتاجة سيرفر صغير؛ بتظهر بس لما مفتاح VAPID يتحط
+  const pushAvailable = !!self.VAPID_KEY && self.VAPID_KEY !== "REPLACE_ME";
   function checkPush() {
-    $("pushHint").classList.toggle("hide", pushOn());
+    $("pushCard").classList.toggle("hide", !pushAvailable);
+    $("pushHint").classList.toggle("hide", !pushAvailable || pushOn());
     if (isIOS && !standalone) $("pushHintTxt").textContent = "📲 على الآيفون: ضيف التطبيق للشاشة الرئيسية (مشاركة ⬆️ ← Add to Home Screen) عشان الإشعارات تشتغل";
     pushStateText();
   }

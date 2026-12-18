@@ -96,10 +96,10 @@ service cloud.firestore {
                  && m.keys().hasOnly(['from', 'type', 'text', 'at'])
                  && m.text is string && m.text.size() > 0 && m.text.size() <= 2000)
               || (m.type == 'voice'
-                 && m.keys().hasOnly(['from', 'type', 'path', 'dur', 'at'])
-                 && m.path is string
-                 && m.path.matches('families/' + fid + '/chats/' + cid + '/' + uid() + '_[0-9]+[.][a-z0-9]+')
-                 && m.dur is number && m.dur >= 0 && m.dur <= 300));
+                 && m.keys().hasOnly(['from', 'type', 'audio', 'mime', 'dur', 'at'])
+                 && m.audio is bytes && m.audio.size() > 0 && m.audio.size() <= 1000000
+                 && m.mime is string && m.mime.matches('audio/[a-z0-9.+-]{1,30}')
+                 && m.dur is number && m.dur >= 0 && m.dur <= 100));
         }
         allow read: if isMember(fid) && inChat();
         allow create: if isMember(fid) && inChat() && (cid == 'family' || dmOk()) && validMsg();
